@@ -1,0 +1,10 @@
+{
+  "name": "whatsapp-deno",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@supabase/supabase-js": "^2.0.0",
+    "baileys": "7.0.0-rc11",
+    "qrcode": "^1.5.4"
+  }
+}
