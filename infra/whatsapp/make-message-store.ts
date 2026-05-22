@@ -64,6 +64,8 @@ export interface MessageStore {
   getConversation: (jid: string) => Conversation | null
   /** Get total number of unread messages */
   getTotalUnread: () => number
+  /** Whether we have real messages for this JID */
+  hasMessagesForJid: (jid: string) => boolean
   /** Mark conversation as read */
   markRead: (jid: string) => void
   /** Clear all messages */
@@ -193,6 +195,7 @@ const now = (): string => {
 export const makeMessageStore = (): MessageStore => {
   const messages: StoredMessage[] = []
   let listening = false
+  let activeSocket: WASocket | null = null
   let messageHandler: ((...args: unknown[]) => void) | null = null
 
   // ─── Internal helpers ─────────────────────────────────────────────
@@ -244,6 +247,10 @@ export const makeMessageStore = (): MessageStore => {
     return messages.filter((m) => !m.fromMe).length
   }
 
+  const hasMessagesForJid = (jid: string): boolean => {
+    return messages.some((message) => message.jid === jid)
+  }
+
   const markRead = (jid: string): void => {
     // Just a no-op for now - unread count recalculation bases on all messages
   }
@@ -253,7 +260,13 @@ export const makeMessageStore = (): MessageStore => {
   }
 
   const startListening = (socket: WASocket): void => {
-    if (listening) return
+    if (activeSocket === socket && listening && messageHandler) return
+
+    if (activeSocket && messageHandler && activeSocket.ev.removeListener) {
+      activeSocket.ev.removeListener('messages.upsert', messageHandler)
+    }
+
+    activeSocket = socket
     listening = true
 
     messageHandler = (data: unknown) => {
@@ -274,6 +287,7 @@ export const makeMessageStore = (): MessageStore => {
             fromMe: extracted.fromMe,
             timestamp: extracted.timestamp,
             dateStr: now(),
+            media: extracted.media,
           })
 
           // Trim oldest if over limit
@@ -295,9 +309,13 @@ export const makeMessageStore = (): MessageStore => {
 
   const stopListening = (): void => {
     if (!listening || !messageHandler) return
+
+    if (activeSocket?.ev.removeListener) {
+      activeSocket.ev.removeListener('messages.upsert', messageHandler)
+    }
+
     listening = false
-    // We can't removeListener without the socket reference,
-    // but since store lifecycle matches app lifecycle, it's fine
+    activeSocket = null
     messageHandler = null
   }
 
@@ -306,6 +324,7 @@ export const makeMessageStore = (): MessageStore => {
     getMessages,
     getConversation,
     getTotalUnread,
+    hasMessagesForJid,
     markRead,
     clear,
     startListening,

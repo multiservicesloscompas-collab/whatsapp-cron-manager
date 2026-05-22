@@ -79,6 +79,9 @@ Deno.test('6. DailySalesSummary type has correct shape', () => {
     },
     exchangeRate: 100,
     saleCount: 1,
+    expenseItems: [],
+    totalExpensesBs: 0,
+    balanceMovements: [],
   }
 
   assertEquals(summary.totalBs, 1500)

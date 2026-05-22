@@ -9,37 +9,93 @@
  * @see docs/spec-whatsapp-service.md section 8
  */
 
-import { success, failure, type Result } from '../../types/result.ts'
-import { makeScheduleTime, type ScheduleTime } from '../../domain/value-objects/schedule-time.ts'
+import { failure, type Result, success } from "../../types/result.ts";
+import {
+  makeScheduleTime,
+  type ScheduleTime,
+} from "../../domain/value-objects/schedule-time.ts";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
 export interface CronEntryConfig {
   /** Schedule time in HH:mm (Caracas timezone) */
-  time: string
+  time: string;
   /** CRON days expression: "*" = daily, "1-6" = Mon-Sat, etc. */
-  days: string
-  /** Message template to send. Supports {{date}} placeholder. */
-  message: string
+  days: string;
+  /** Message template to send. Supports {{date}}, {{day}}, {{time}}, {{street_washers}}. */
+  message: string;
   /** Whether this cron is enabled */
-  enabled: boolean
+  enabled: boolean;
 }
 
 export interface CronConfig {
-  morning: CronEntryConfig
-  night: CronEntryConfig
+  morning: CronEntryConfig;
+  night: CronEntryConfig;
   /** JID of the target group or contact */
-  targetJid: string
+  targetJid: string;
   /** Timezone for scheduling */
-  timezone: string
+  timezone: string;
 }
+
+const normalizeCronEntry = (
+  rawEntry: unknown,
+  defaults: CronEntryConfig,
+): CronEntryConfig => {
+  const entry = typeof rawEntry === "object" && rawEntry !== null &&
+      !Array.isArray(rawEntry)
+    ? rawEntry as Partial<CronEntryConfig>
+    : {};
+
+  return {
+    time: typeof entry.time === "string" ? entry.time : defaults.time,
+    days: typeof entry.days === "string" ? entry.days : defaults.days,
+    message: typeof entry.message === "string"
+      ? entry.message
+      : defaults.message,
+    enabled: typeof entry.enabled === "boolean"
+      ? entry.enabled
+      : defaults.enabled,
+  };
+};
+
+export const normalizeCronConfig = (
+  rawConfig: unknown,
+): Result<CronConfig, string> => {
+  const config = typeof rawConfig === "object" && rawConfig !== null &&
+      !Array.isArray(rawConfig)
+    ? rawConfig as Partial<CronConfig>
+    : {};
+
+  const normalizedConfig: CronConfig = {
+    morning: normalizeCronEntry(config.morning, DEFAULT_CONFIG.morning),
+    night: normalizeCronEntry(config.night, DEFAULT_CONFIG.night),
+    targetJid: typeof config.targetJid === "string"
+      ? config.targetJid
+      : DEFAULT_CONFIG.targetJid,
+    timezone: typeof config.timezone === "string"
+      ? config.timezone
+      : DEFAULT_CONFIG.timezone,
+  };
+
+  const morningTime = makeScheduleTime(normalizedConfig.morning.time);
+  if (morningTime.isFailure) {
+    return failure(`Hora matutina inválida: ${morningTime.getError()}`);
+  }
+
+  const nightTime = makeScheduleTime(normalizedConfig.night.time);
+  if (nightTime.isFailure) {
+    return failure(`Hora nocturna inválida: ${nightTime.getError()}`);
+  }
+
+  return success(normalizedConfig);
+};
 
 // ─── Defaults ──────────────────────────────────────────────────────────────
 
 const DEFAULT_CONFIG: CronConfig = {
   morning: {
-    time: '08:30',
-    days: '*',
+    time: "08:30",
+    days: "*",
     message: `🌞 ¡Feliz {{day}} equipo! Vamos con todo.
 
 Recordemos hoy:
@@ -52,8 +108,8 @@ Recordemos hoy:
     enabled: true,
   },
   night: {
-    time: '19:30',
-    days: '1-6',
+    time: "19:30",
+    days: "1-6",
     message: `🌙 Buenas equipo, cerramos el día.
 
 Por favor, recordemos:
@@ -64,15 +120,15 @@ Por favor, recordemos:
 ¡Gracias por el esfuerzo de hoy! 🙌`,
     enabled: true,
   },
-  targetJid: '120363394083049638@g.us',
-  timezone: 'America/Caracas',
-}
+  targetJid: "120363394083049638@g.us",
+  timezone: "America/Caracas",
+};
 
 // ─── Factory ───────────────────────────────────────────────────────────────
 
 export interface CronConfigDeps {
   /** Path to the JSON config file */
-  configPath: string
+  configPath: string;
 }
 
 export const makeCronConfig = (deps: CronConfigDeps) => {
@@ -80,69 +136,49 @@ export const makeCronConfig = (deps: CronConfigDeps) => {
 
   const read = async (): Promise<Result<CronConfig, string>> => {
     try {
-      const content = await Deno.readTextFile(deps.configPath)
-      const parsed = JSON.parse(content) as CronConfig
-
-      // Validate required fields with basic merging
-      const config = {
-        ...DEFAULT_CONFIG,
-        ...parsed,
-        morning: { ...DEFAULT_CONFIG.morning, ...parsed.morning },
-        night: { ...DEFAULT_CONFIG.night, ...parsed.night },
-      }
-
-      // Validate times
-      const morningTime = makeScheduleTime(config.morning.time)
-      if (morningTime.isFailure) {
-        return failure(`Hora matutina inválida: ${morningTime.getError()}`)
-      }
-
-      const nightTime = makeScheduleTime(config.night.time)
-      if (nightTime.isFailure) {
-        return failure(`Hora nocturna inválida: ${nightTime.getError()}`)
-      }
-
-      return success(config)
+      const content = await Deno.readTextFile(deps.configPath);
+      return normalizeCronConfig(JSON.parse(content));
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) {
         // File doesn't exist yet — return defaults
-        return success({ ...DEFAULT_CONFIG, targetJid: DEFAULT_CONFIG.targetJid })
+        return success({
+          ...DEFAULT_CONFIG,
+          targetJid: DEFAULT_CONFIG.targetJid,
+        });
       }
-      const reason = error instanceof Error ? error.message : String(error)
-      return failure(`Error al leer configuración: ${reason}`)
+      const reason = error instanceof Error ? error.message : String(error);
+      return failure(`Error al leer configuración: ${reason}`);
     }
-  }
+  };
 
   // ─── Write ─────────────────────────────────────────────────────────
 
   const write = async (config: CronConfig): Promise<Result<void, string>> => {
     try {
-      // Validate times before saving
-      const morningTime = makeScheduleTime(config.morning.time)
-      if (morningTime.isFailure) {
-        return failure(`Hora matutina inválida: ${morningTime.getError()}`)
+      const normalizedConfig = normalizeCronConfig(config);
+      if (normalizedConfig.isFailure) {
+        return failure(normalizedConfig.getError());
       }
 
-      const nightTime = makeScheduleTime(config.night.time)
-      if (nightTime.isFailure) {
-        return failure(`Hora nocturna inválida: ${nightTime.getError()}`)
-      }
-
-      const json = JSON.stringify(config, null, 2)
-      await Deno.writeTextFile(deps.configPath, json, { create: true })
-      return success(undefined)
+      const json = JSON.stringify(normalizedConfig.getValue(), null, 2);
+      await Deno.writeTextFile(deps.configPath, json, { create: true });
+      return success(undefined);
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      return failure(`Error al guardar configuración: ${reason}`)
+      const reason = error instanceof Error ? error.message : String(error);
+      return failure(`Error al guardar configuración: ${reason}`);
     }
-  }
+  };
 
   // ─── Get defaults ──────────────────────────────────────────────────
 
-  const getDefaults = (): CronConfig => ({ ...DEFAULT_CONFIG })
+  const getDefaults = (): CronConfig => ({
+    ...DEFAULT_CONFIG,
+    morning: { ...DEFAULT_CONFIG.morning },
+    night: { ...DEFAULT_CONFIG.night },
+  });
 
-  return { read, write, getDefaults }
-}
+  return { read, write, getDefaults };
+};
 
 /** Extract type from factory */
-export type CronConfigManager = ReturnType<typeof makeCronConfig>
+export type CronConfigManager = ReturnType<typeof makeCronConfig>;

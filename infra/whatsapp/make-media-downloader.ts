@@ -30,7 +30,8 @@ export const makeMediaDownloader = (deps: { getSocket: () => WASocket | null }) 
     messageContent: Record<string, unknown>,
   ): Promise<Uint8Array | null> => {
     const socket = deps.getSocket()
-    if (!socket) return null
+    if (!socket?.waUploadToServer) return null
+    const reuploadRequest = socket.waUploadToServer
 
     try {
       // Construct a minimal WAMessage-like object for Baileys
@@ -49,8 +50,7 @@ export const makeMediaDownloader = (deps: { getSocket: () => WASocket | null }) 
         {},
         {
           reuploadRequest: async (m: any) => {
-            // If the media URL expired, re-upload via the socket
-            return socket!.waUploadToServer(m as any) as any
+            return reuploadRequest(m as any) as any
           },
           logger: console as any,
         },

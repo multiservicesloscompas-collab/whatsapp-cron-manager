@@ -16,6 +16,9 @@ interface FakeSocket {
   }
   end: (input?: unknown) => void
   _emit: (event: string, data: any) => void
+  user?: {
+    id?: string
+  }
 }
 
 const createFakeSocket = (): FakeSocket => {
@@ -38,12 +41,15 @@ const createFakeSocket = (): FakeSocket => {
   }
 }
 
+type TimeoutCallback = () => void | Promise<void>
+
 /** Temporarily replace globalThis.setTimeout, returns original. */
 const captureSetTimeout = (
-  captured: Array<{ delay: number }>,
+  captured: Array<{ delay: number; callback: TimeoutCallback }>,
 ): typeof globalThis.setTimeout => {
-  const replacement = ((_cb: unknown, delay: number): number => {
-    captured.push({ delay })
+  const replacement = ((cb: unknown, delay: number): number => {
+    if (typeof cb !== 'function') throw new Error('Expected function callback')
+    captured.push({ delay, callback: cb as TimeoutCallback })
     return captured.length
   }) as unknown as typeof globalThis.setTimeout
   const orig = globalThis.setTimeout
@@ -55,7 +61,29 @@ const restoreSetTimeout = (orig: typeof globalThis.setTimeout): void => {
   globalThis.setTimeout = orig
 }
 
+const flushMicrotasks = async (): Promise<void> => {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+const waitFor = async (
+  predicate: () => boolean,
+  attempts = 10,
+): Promise<void> => {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    await flushMicrotasks()
+    if (predicate()) return
+  }
+
+  throw new Error('Condition not met in time')
+}
+
 const DISCONNECT_REASON = { loggedOut: 401 }
+
+const QR_CODE_BINDINGS = {
+  toString: async (value: string) => `QR:${value}`,
+  toDataURL: async (value: string) => `data:image/png;base64,${value}`,
+}
 
 
 // ─── Tests ─────────────────────────────────────────────────────────────────
@@ -79,6 +107,7 @@ Deno.test(
         saveCreds: async () => {},
       }),
       DisconnectReason: DISCONNECT_REASON,
+      qrCode: QR_CODE_BINDINGS,
     })
 
     await client.start()
@@ -129,15 +158,66 @@ Deno.test(
 
       // Debe contener el QR en ASCII (la librería funciona) o el link original
       const hasQrAscii = logs.some((l) => l.includes('█') || l.includes('▀'))
+      const hasMockQr = logs.some((l) => l.includes('QR:test-qr-string-12345'))
       const hasLink = logs.some((l) => l.includes('test-qr-string-12345'))
 
       assert(
-        hasQrAscii || hasLink,
+        hasQrAscii || hasMockQr || hasLink,
         'Debería mostrar el QR renderizado o el link como fallback',
       )
     } finally {
       console.log = origLog
     }
+  },
+)
+
+Deno.test(
+  '11. getOwnJid() returns normalized account jid after open connection',
+  async () => {
+    const f = createFakeSocket()
+    f.user = { id: '584129833320:12@s.whatsapp.net' }
+
+    const client = makeWhatsAppClient({
+      authFolder: 'test_auth',
+      makeWASocket: () => f,
+      useMultiFileAuthState: async () => ({
+        state: {},
+        saveCreds: async () => {},
+      }),
+      DisconnectReason: DISCONNECT_REASON,
+    })
+
+    await client.start()
+    f._emit('connection.update', { connection: 'open' })
+
+    assertEquals(client.getOwnJid(), '584129833320@s.whatsapp.net')
+  },
+)
+
+Deno.test(
+  '11.1 onConnectionOpen receives normalized own jid after open connection',
+  async () => {
+    const f = createFakeSocket()
+    f.user = { id: '584129833320:12@s.whatsapp.net' }
+    const ownJids: string[] = []
+
+    const client = makeWhatsAppClient({
+      authFolder: 'test_auth',
+      makeWASocket: () => f,
+      useMultiFileAuthState: async () => ({
+        state: {},
+        saveCreds: async () => {},
+      }),
+      DisconnectReason: DISCONNECT_REASON,
+      onConnectionOpen: (ownJid) => {
+        ownJids.push(ownJid)
+      },
+    })
+
+    await client.start()
+    f._emit('connection.update', { connection: 'open' })
+
+    assertEquals(ownJids, ['584129833320@s.whatsapp.net'])
   },
 )
 
@@ -160,6 +240,7 @@ Deno.test(
     f._emit('connection.update', { connection: 'connecting' })
 
     assertEquals(client.getConnectionStatus(), 'connecting')
+    assertEquals(client.getSessionState().phase, 'reconnecting')
   },
 )
 
@@ -182,6 +263,7 @@ Deno.test(
     f._emit('connection.update', { connection: 'open' })
 
     assertEquals(client.getConnectionStatus(), 'open')
+    assertEquals(client.getSessionState().phase, 'connected')
   },
 )
 
@@ -189,7 +271,7 @@ Deno.test(
   "4. 'close' + non-loggedOut schedules reconnect (~1s first attempt)",
   async () => {
     const f = createFakeSocket()
-    const capturedTimeouts: Array<{ delay: number }> = []
+    const capturedTimeouts: Array<{ delay: number; callback: TimeoutCallback }> = []
     const orig = captureSetTimeout(capturedTimeouts)
 
     try {
@@ -211,6 +293,8 @@ Deno.test(
       })
 
       assertEquals(client.getConnectionStatus(), 'closed')
+      assertEquals(client.getSessionState().phase, 'reconnecting')
+      assertEquals(client.getSessionState().nextReconnectDelayMs, 1000)
       assertEquals(capturedTimeouts.length, 1)
       assertEquals(capturedTimeouts[0].delay, 1000)
     } finally {
@@ -221,7 +305,7 @@ Deno.test(
 
 Deno.test('5. Multiple disconnects cap backoff at 30s', async () => {
   const f = createFakeSocket()
-  const captured: Array<{ delay: number }> = []
+  const captured: Array<{ delay: number; callback: TimeoutCallback }> = []
   const orig = captureSetTimeout(captured)
 
   try {
@@ -261,32 +345,104 @@ Deno.test('5. Multiple disconnects cap backoff at 30s', async () => {
 })
 
 Deno.test(
-  "6. 'close' + loggedOut sets status to 'loggedOut' and does NOT retry",
+  "6. 'close' + loggedOut clears auth state before relink socket recreation",
   async () => {
-    const f = createFakeSocket()
-    const capturedTimeouts: Array<{ delay: number }> = []
+    const firstSocket = createFakeSocket()
+    const secondSocket = createFakeSocket()
+    const sockets = [firstSocket, secondSocket]
+    const capturedTimeouts: Array<{ delay: number; callback: TimeoutCallback }> = []
+    const events: string[] = []
     const orig = captureSetTimeout(capturedTimeouts)
 
     try {
       const client = makeWhatsAppClient({
         authFolder: 'test_auth',
-        makeWASocket: () => f,
+        makeWASocket: () => {
+          const socket = sockets.shift()
+          if (!socket) throw new Error('No fake socket available')
+          events.push('create-socket')
+          return socket
+        },
         useMultiFileAuthState: async () => ({
           state: {},
           saveCreds: async () => {},
         }),
         DisconnectReason: { loggedOut: 401 },
+        clearAuthState: async (folder) => {
+          events.push(`clear-auth:${folder}`)
+        },
       })
 
       await client.start()
 
-      f._emit('connection.update', {
+      firstSocket._emit('connection.update', {
         connection: 'close',
         lastDisconnect: { error: { output: { statusCode: 401 } } },
       })
 
       assertEquals(client.getConnectionStatus(), 'loggedOut')
-      assertEquals(capturedTimeouts.length, 0)
+      assertEquals(client.getSessionState().phase, 'relink_required')
+      assertEquals(capturedTimeouts.length, 1)
+      assertEquals(capturedTimeouts[0].delay, 1000)
+
+      await capturedTimeouts[0].callback()
+
+      assertEquals(events, [
+        'create-socket',
+        'clear-auth:test_auth',
+        'create-socket',
+      ])
+      assertEquals(client.getSocket(), secondSocket)
+    } finally {
+      restoreSetTimeout(orig)
+    }
+  },
+)
+
+Deno.test(
+  '6.1 loggedOut relink proceeds to qr_pending after auth state reset',
+  async () => {
+    const firstSocket = createFakeSocket()
+    const secondSocket = createFakeSocket()
+    const sockets = [firstSocket, secondSocket]
+    const capturedTimeouts: Array<{ delay: number; callback: TimeoutCallback }> = []
+    const orig = captureSetTimeout(capturedTimeouts)
+
+    try {
+      const client = makeWhatsAppClient({
+        authFolder: 'test_auth',
+        makeWASocket: () => {
+          const socket = sockets.shift()
+          if (!socket) throw new Error('No fake socket available')
+          return socket
+        },
+        useMultiFileAuthState: async () => ({
+          state: {},
+          saveCreds: async () => {},
+        }),
+        DisconnectReason: DISCONNECT_REASON,
+        clearAuthState: async () => {},
+        qrCode: QR_CODE_BINDINGS,
+      })
+
+      await client.start()
+
+      firstSocket._emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: { output: { statusCode: 401 } } },
+      })
+
+      await capturedTimeouts[0].callback()
+      secondSocket._emit('connection.update', { qr: 'fresh-qr-after-logout' })
+      await waitFor(() => client.getSessionState().qrDataUrl !== null)
+
+      assertEquals(client.getConnectionStatus(), 'loggedOut')
+      assertEquals(client.getSessionState().phase, 'qr_pending')
+      assertEquals(client.getSessionState().requiresUserAction, true)
+      assertEquals(
+        client.getSessionState().qrDataUrl,
+        'data:image/png;base64,fresh-qr-after-logout',
+      )
     } finally {
       restoreSetTimeout(orig)
     }
@@ -372,4 +528,105 @@ Deno.test('9. stop() closes socket gracefully', async () => {
   assertEquals(endCalled, true)
   assertEquals(client.getSocket(), null)
   assertEquals(client.getConnectionStatus(), 'closed')
+  assertEquals(client.getSessionState().phase, 'disconnected')
+})
+
+Deno.test('12. onSocket is called again after a reconnect creates a new socket', async () => {
+  const firstSocket = createFakeSocket()
+  const secondSocket = createFakeSocket()
+  const sockets = [firstSocket, secondSocket]
+  const attachedSockets: FakeSocket[] = []
+  const capturedTimeouts: Array<{ delay: number; callback: TimeoutCallback }> = []
+  const orig = captureSetTimeout(capturedTimeouts)
+
+  try {
+    const client = makeWhatsAppClient({
+      authFolder: 'test_auth',
+      makeWASocket: () => {
+        const nextSocket = sockets.shift()
+        if (!nextSocket) throw new Error('No fake socket available')
+        return nextSocket
+      },
+      useMultiFileAuthState: async () => ({
+        state: {},
+        saveCreds: async () => {},
+      }),
+      DisconnectReason: DISCONNECT_REASON,
+      onSocket: (socket) => {
+        attachedSockets.push(socket as FakeSocket)
+      },
+    })
+
+    await client.start()
+    firstSocket._emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 500 } } },
+    })
+
+    assertEquals(capturedTimeouts.length, 1)
+    await capturedTimeouts[0].callback()
+
+    assertEquals(attachedSockets, [firstSocket, secondSocket])
+    assertEquals(client.getSocket(), secondSocket)
+  } finally {
+    restoreSetTimeout(orig)
+  }
+})
+
+Deno.test('13. QR update exposes qr_pending session with qrDataUrl', async () => {
+  const f = createFakeSocket()
+
+  const client = makeWhatsAppClient({
+    authFolder: 'test_auth',
+    makeWASocket: () => f,
+    useMultiFileAuthState: async () => ({
+      state: {},
+      saveCreds: async () => {},
+    }),
+    DisconnectReason: DISCONNECT_REASON,
+    qrCode: QR_CODE_BINDINGS,
+  })
+
+  await client.start()
+  f._emit('connection.update', { qr: 'test-qr-string-12345' })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  assertEquals(client.getSessionState().phase, 'qr_pending')
+  assertEquals(client.getSessionState().requiresUserAction, true)
+  assertEquals(
+    client.getSessionState().qrDataUrl,
+    'data:image/png;base64,test-qr-string-12345',
+  )
+})
+
+Deno.test('14. QR update falls back to svg data url when png conversion fails', async () => {
+  const f = createFakeSocket()
+
+  const client = makeWhatsAppClient({
+    authFolder: 'test_auth',
+    makeWASocket: () => f,
+    useMultiFileAuthState: async () => ({
+      state: {},
+      saveCreds: async () => {},
+    }),
+    DisconnectReason: DISCONNECT_REASON,
+    qrCode: {
+      toString: async (value: string, options: { type: string; small: boolean }) =>
+        options.type === 'svg' ? `<svg data-qr="${value}"></svg>` : `QR:${value}`,
+      toDataURL: async () => {
+        throw new Error('png generation failed')
+      },
+    },
+  })
+
+  await client.start()
+  f._emit('connection.update', { qr: 'fallback-qr-123' })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  assertEquals(client.getSessionState().phase, 'qr_pending')
+  assertEquals(client.getSessionState().requiresUserAction, true)
+  assertEquals(
+    client.getSessionState().qrDataUrl,
+    'data:image/svg+xml;charset=utf-8,%3Csvg%20data-qr%3D%22fallback-qr-123%22%3E%3C%2Fsvg%3E',
+  )
 })

@@ -63,6 +63,28 @@ export interface DailySalesSummary {
   >
   exchangeRate: number | null
   saleCount: number
+  expenseItems: DailyExpenseItem[]
+  totalExpensesBs: number
+  balanceMovements: PaymentBalanceMovement[]
+}
+
+export interface DailyExpenseItem {
+  label: string
+  amountBs: number
+}
+
+export type PaymentBalanceOperationType = 'avance' | 'equilibrio'
+
+export interface PaymentBalanceMovement {
+  operationType: PaymentBalanceOperationType
+  fromMethod: PaymentMethod
+  toMethod: PaymentMethod
+  amount: number
+  amountOutBs: number
+  amountOutUsd: number
+  amountInBs: number
+  amountInUsd: number
+  note: string | null
 }
 
 // ─── Constructor ───────────────────────────────────────────────────────────

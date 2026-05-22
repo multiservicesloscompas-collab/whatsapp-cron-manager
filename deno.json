@@ -5,6 +5,7 @@
   },
   "imports": {
     "@danet/core": "jsr:@danet/core@^2.9.6",
+    "@google/genai": "npm:@google/genai@^2.4.0",
     "@supabase/supabase-js": "npm:@supabase/supabase-js@^2.0.0",
     "@whiskeysockets/baileys": "npm:baileys@7.0.0-rc11",
     "@std/cron": "jsr:@std/cron@^0.224.0",

@@ -123,6 +123,15 @@ export const isRentalPendingPickup = (
   return pickupDate <= today
 }
 
+/**
+ * Checks if a rental should appear in the street washers block.
+ * Includes rentals still out in the street and finalized rentals with pending payment.
+ */
+export const isStreetWasherPending = (rental: WasherRental): boolean => {
+  if (rental.status !== 'finalizado') return true
+  return !rental.isPaid
+}
+
 // ─── Constructor ───────────────────────────────────────────────────────────
 
 /**
@@ -214,4 +223,27 @@ export const formatRentalForChecklist = (rental: WasherRental): string => {
   lines.push(`   💰 Pagó: ${paidStatus}`)
 
   return lines.join('\n')
+}
+
+const getStreetWasherPickupLabel = (rental: WasherRental): string => {
+  if (rental.status === 'finalizado') return 'Retiro hecho ✅'
+  if (rental.pickupTime) return `Retirar ${rental.pickupTime}`
+  return 'Retirar por coordinar'
+}
+
+const getStreetWasherPaymentLabel = (rental: WasherRental): string => {
+  return rental.isPaid ? 'Pagado ✅' : '🚨Pago pendiente🚨'
+}
+
+/**
+ * Formats a washer rental for the morning {{street_washers}} variable.
+ */
+export const formatStreetWasherForWhatsApp = (rental: WasherRental): string => {
+  const customerName = rental.customer?.name || 'Cliente desconocido'
+  const address = rental.customer?.address || 'Sin dirección registrada'
+
+  return [
+    `${customerName} - ${address}`,
+    `${getStreetWasherPickupLabel(rental)} - ${getStreetWasherPaymentLabel(rental)}`,
+  ].join('\n')
 }

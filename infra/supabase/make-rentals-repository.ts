@@ -44,6 +44,12 @@ export interface RentalsRepository {
    * Get all active rentals (agendado + enviado).
    */
   getAllActiveRentals: () => Promise<Result<WasherRental[], string>>
+
+  /**
+   * Get rentals that should appear as still in the street operationally.
+   * Includes sent rentals and finalized-but-unpaid rentals.
+   */
+  getStreetWashers: () => Promise<Result<WasherRental[], string>>
 }
 
 // ─── Query Builder ─────────────────────────────────────────────────────────
@@ -171,10 +177,34 @@ export const makeRentalsRepository = (
     }
   }
 
+  // ─── Street washers ─────────────────────────────────────────────
+
+  const getStreetWashers = async (): Promise<Result<WasherRental[], string>> => {
+    try {
+      const { data, error } = await deps.supabase
+        .from('washer_rentals')
+        .select(RENTAL_SELECT)
+        .or('status.neq.finalizado,and(status.eq.finalizado,is_paid.eq.false)')
+        .order('pickup_date', { ascending: true, nullsFirst: true })
+        .order('pickup_time', { ascending: true, nullsFirst: true })
+        .order('created_at', { ascending: false })
+
+      if (error) {
+        return failure(`Error al obtener lavadoras en la calle: ${error.message}`)
+      }
+
+      return success(rowsToRentals(data || []))
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      return failure(`Error inesperado: ${reason}`)
+    }
+  }
+
   return {
     getPendingPickups,
     getActiveRentalsForDate,
     getUnpaidRentals,
     getAllActiveRentals,
+    getStreetWashers,
   }
 }

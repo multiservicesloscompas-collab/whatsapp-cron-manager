@@ -28,3 +28,24 @@ export type ConnectionStatus =
   | 'closing'
   | 'closed'
   | 'loggedOut'
+
+export type WhatsAppSessionPhase =
+  | 'connected'
+  | 'reconnecting'
+  | 'qr_pending'
+  | 'relink_required'
+  | 'disconnected'
+
+export interface WhatsAppSessionState {
+  connectionStatus: ConnectionStatus
+  phase: WhatsAppSessionPhase
+  requiresUserAction: boolean
+  canAutoReconnect: boolean
+  reconnectAttempt: number
+  nextReconnectDelayMs: number | null
+  qr: string | null
+  qrDataUrl: string | null
+  qrGeneratedAt: string | null
+  lastDisconnectCode: number | null
+  updatedAt: string
+}

@@ -1,268 +1,190 @@
-/**
- * CRON Scheduler — Simple interval-based job scheduling.
- *
- * Manages start/stop/reload for morning and night CRON jobs.
- * Supports manual trigger for testing.
- * Uses setInterval instead of @std/cron for full lifecycle control.
- *
- * @see docs/spec-whatsapp-service.md section 8.4
- */
-
-import { success, failure, isFailure, type Result } from '../../types/result.ts'
-import type { CronConfig, CronEntryConfig } from './make-cron-config.ts'
-
-// ─── Types ─────────────────────────────────────────────────────────────────
+import { failure, isFailure, type Result, success } from "../../types/result.ts";
+import type { AppSettings } from "./app-settings.ts";
+import type { CronJob, CronJobMessage } from "./cron-job.ts";
+import type { CronRuntimeState } from "./cron-runtime.ts";
+import {
+  resolveCronExecutionPlan,
+  type CronMessageRenderer,
+  type RenderedCronMessage,
+} from "./make-cron-message-renderer.ts";
+import { getZonedDateParts, isDayMatch } from "./cron-time.ts";
 
 export interface CronSchedulerDeps {
-  /** Function to send a WhatsApp message */
-  sendMessage: (jid: string, text: string) => Promise<Result<void, string>>
-  /** Current target JID (group or contact) */
-  getTargetJid: () => string
-  /** Optional builder for real morning message data */
-  buildMorningMessage?: (date?: string) => Promise<Result<string, string>>
-  /** Optional builder for real night message data */
-  buildNightMessage?: (date?: string) => Promise<Result<string, string>>
+  sendMessage: (jid: string, text: string) => Promise<Result<void, string>>;
+  messageRenderer: CronMessageRenderer;
+  onTriggered?: (cronJobId: string) => void;
+  wait?: (ms: number) => Promise<void>;
+  random?: () => number;
 }
 
 export interface CronScheduler {
-  /** Start all cron jobs from config */
-  startAll: (config: CronConfig) => void
-  /** Stop all running cron jobs */
-  stopAll: () => void
-  /** Reload cron jobs from updated config */
-  reload: (config: CronConfig) => void
-  /** Manually trigger morning cron */
-  triggerMorning: (config: CronConfig) => Promise<Result<void, string>>
-  /** Manually trigger night cron */
-  triggerNight: (config: CronConfig) => Promise<Result<void, string>>
-  /** Preview rendered morning message */
-  previewMorning: (config: CronConfig) => string
-  /** Preview rendered night message */
-  previewNight: (config: CronConfig) => string
+  startAll: (state: CronRuntimeState) => void;
+  stopAll: () => void;
+  reload: (state: CronRuntimeState) => void;
+  triggerCronJob: (
+    cronJob: CronJob,
+    settings: AppSettings,
+  ) => Promise<Result<void, string>>;
 }
 
-// ─── Message helpers ───────────────────────────────────────────────────────
+const CHECK_INTERVAL_MS = 30_000;
+const LLM_RETRY_DELAYS_MS = [2_000, 5_000, 8_000] as const;
 
-const getTodayDate = (): string => {
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = String(now.getMonth() + 1).padStart(2, '0')
-  const day = String(now.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
+const chooseFallbackMessage = (
+  renderedMessage: Pick<RenderedCronMessage, "fallbackMessages">,
+  random: () => number,
+): string | null => {
+  if (!renderedMessage.fallbackMessages?.length) return null;
 
-const getDayName = (): string => {
-  const days = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
-  return days[new Date().getDay()]
-}
-
-const formatTime = (): string => {
-  const now = new Date()
-  const hh = String(now.getHours()).padStart(2, '0')
-  const mm = String(now.getMinutes()).padStart(2, '0')
-  return `${hh}:${mm}`
-}
-
-/**
- * Replaces template placeholders in the message.
- * Supports: {{date}}, {{day}}, {{time}}
- */
-const renderMessage = (template: string): string => {
-  return template
-    .replace(/\{\{date\}\}/g, getTodayDate())
-    .replace(/\{\{day\}\}/g, getDayName())
-    .replace(/\{\{time\}\}/g, formatTime())
-}
-
-/**
- * Check if current time matches HH:mm within a 1-minute window.
- */
-const isTimeMatch = (hhmm: string): boolean => {
-  const now = new Date()
-  const hh = String(now.getHours()).padStart(2, '0')
-  const mm = String(now.getMinutes()).padStart(2, '0')
-  const current = `${hh}:${mm}`
-  return current === hhmm
-}
-
-/**
- * Check if today's day-of-week matches a CRON days expression.
- * Supports: "*" (any), "1-5" (Mon-Fri), "1-6" (Mon-Sat), "0,6" (Sat-Sun)
- */
-const isDayMatch = (daysExpr: string): boolean => {
-  if (daysExpr === '*') return true
-
-  const today = new Date().getDay() // 0=Sun, 1=Mon, ..., 6=Sat
-
-  // Parse ranges like "1-5" and lists like "0,6"
-  for (const part of daysExpr.split(',')) {
-    const trimmed = part.trim()
-    if (trimmed.includes('-')) {
-      const [start, end] = trimmed.split('-').map(Number)
-      if (today >= start && today <= end) return true
-    } else if (Number(trimmed) === today) {
-      return true
-    }
-  }
-
-  return false
-}
-
-// ─── Factory ───────────────────────────────────────────────────────────────
+  const index = Math.min(
+    renderedMessage.fallbackMessages.length - 1,
+    Math.floor(random() * renderedMessage.fallbackMessages.length),
+  );
+  return renderedMessage.fallbackMessages[index] ?? null;
+};
 
 export const makeCronScheduler = (deps: CronSchedulerDeps): CronScheduler => {
-  let checkInterval: ReturnType<typeof setInterval> | null = null
-  let morningLastFired: string | null = null
-  let nightLastFired: string | null = null
+  let checkInterval: ReturnType<typeof setInterval> | null = null;
+  let currentState: CronRuntimeState | null = null;
+  let lastFired = new Map<string, string>();
+  const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const random = deps.random ?? Math.random;
 
-  // Store current config for checker
-  let currentConfig: CronConfig | null = null
+  const renderLlmMessageWithRetries = async (
+    message: CronJobMessage,
+    settings: AppSettings,
+    label: string,
+  ): Promise<Result<RenderedCronMessage, string>> => {
+    let lastError = "Error desconocido al generar mensaje con LLM";
 
-  // Check every 30 seconds (half-minute granularity)
-  const CHECK_INTERVAL_MS = 30_000
+    for (let attempt = 0; attempt <= LLM_RETRY_DELAYS_MS.length; attempt++) {
+      const renderedResult = await deps.messageRenderer.renderMessage(message, settings);
+      if (!isFailure(renderedResult)) return success(renderedResult.getValue());
 
-  // ─── Minute checker ───────────────────────────────────────────────
+      lastError = renderedResult.getError();
+      console.error(`[${label}] Intento ${attempt + 1} de LLM falló: ${lastError}`);
+
+      if (attempt < LLM_RETRY_DELAYS_MS.length) {
+        await wait(LLM_RETRY_DELAYS_MS[attempt]);
+      }
+    }
+
+    return failure(lastError);
+  };
+
+  const executeCronJob = async (
+    cronJob: CronJob,
+    settings: AppSettings,
+    label: string,
+  ): Promise<Result<void, string>> => {
+    if (!cronJob.targetJid) {
+      return failure("No hay JID destino configurado para este cron");
+    }
+
+    const executionPlan = resolveCronExecutionPlan(cronJob, random);
+
+    for (const message of executionPlan.messages) {
+      const renderedResult = message.contentType === "llm_generated"
+        ? await renderLlmMessageWithRetries(message, settings, label)
+        : await deps.messageRenderer.renderMessage(message, settings);
+
+      if (isFailure(renderedResult)) {
+        if (message.contentType !== "llm_generated") {
+          console.error(`[${label}] ${renderedResult.getError()}`);
+          return failure(renderedResult.getError());
+        }
+
+        const fallbackMessage = chooseFallbackMessage({ fallbackMessages: message.fallbackMessages }, random);
+        if (!fallbackMessage) {
+          console.error(`[${label}] ${renderedResult.getError()}`);
+          return failure(renderedResult.getError());
+        }
+
+        const fallbackSendResult = await deps.sendMessage(cronJob.targetJid, fallbackMessage);
+        if (isFailure(fallbackSendResult)) {
+          console.error(`[${label}] ${fallbackSendResult.getError()}`);
+          return failure(fallbackSendResult.getError());
+        }
+
+        console.log(`[${label}] Mensaje fallback enviado correctamente`);
+        continue;
+      }
+
+      const renderedMessage = renderedResult.getValue();
+      const sendResult = await deps.sendMessage(cronJob.targetJid, renderedMessage.text);
+      if (isFailure(sendResult)) {
+        console.error(`[${label}] ${sendResult.getError()}`);
+        return failure(sendResult.getError());
+      }
+    }
+
+    deps.onTriggered?.(cronJob.id);
+    console.log(`[${label}] Mensajes enviados correctamente`);
+    return success(undefined);
+  };
 
   const tick = async (): Promise<void> => {
-    if (!currentConfig) return
+    if (!currentState) return;
 
-    const now = new Date()
-    const todayKey = getTodayDate()
+    const zoned = getZonedDateParts(currentState.settings.timezone);
 
-    // Morning check
-    if (currentConfig.morning.enabled) {
-      const fireKey = `${todayKey}-${currentConfig.morning.time}`
-      if (isTimeMatch(currentConfig.morning.time) && morningLastFired !== fireKey) {
-        if (isDayMatch(currentConfig.morning.days)) {
-          morningLastFired = fireKey
-          console.log(`[${now.toISOString()}] ⏰ CRON MATUTINO disparado`)
-          await executeJob(currentConfig.morning, 'MATUTINO', currentConfig.targetJid, deps.buildMorningMessage)
-        }
-      }
+    for (const cronJob of currentState.cronJobs) {
+      if (!cronJob.enabled) continue;
+      if (!isDayMatch(cronJob.days, zoned.dayOfWeek)) continue;
+      if (cronJob.scheduleTime !== zoned.time) continue;
+
+      const fireKey = `${zoned.date}-${cronJob.scheduleTime}`;
+      if (lastFired.get(cronJob.id) === fireKey) continue;
+
+      lastFired.set(cronJob.id, fireKey);
+      await executeCronJob(cronJob, currentState.settings, `${cronJob.name} automático`);
+    }
+  };
+
+  const startAll = (state: CronRuntimeState): void => {
+    currentState = state;
+    lastFired = new Map();
+
+    if (checkInterval) clearInterval(checkInterval);
+    checkInterval = setInterval(tick, CHECK_INTERVAL_MS);
+
+    console.log("✅ CRON scheduler iniciado");
+    for (const cronJob of state.cronJobs) {
+      console.log(
+        `   ${cronJob.enabled ? "⏰" : "⏸️"} ${cronJob.name}: ${cronJob.scheduleTime} (${cronJob.days})`,
+      );
     }
 
-    // Night check
-    if (currentConfig.night.enabled) {
-      const fireKey = `${todayKey}-${currentConfig.night.time}`
-      if (isTimeMatch(currentConfig.night.time) && nightLastFired !== fireKey) {
-        if (isDayMatch(currentConfig.night.days)) {
-          nightLastFired = fireKey
-          console.log(`[${now.toISOString()}] ⏰ CRON NOCTURNO disparado`)
-          await executeJob(currentConfig.night, 'NOCTURNO', currentConfig.targetJid, deps.buildNightMessage)
-        }
-      }
-    }
-  }
-
-  // ─── Job executor ──────────────────────────────────────────────────
-
-  const executeJob = async (
-    entry: CronEntryConfig,
-    label: string,
-    targetJidOverride?: string,
-    builder?: (date?: string) => Promise<Result<string, string>>,
-  ): Promise<Result<void, string>> => {
-    const jid = targetJidOverride || deps.getTargetJid()
-    if (!jid) {
-      console.error(`[${label}] No hay JID destino configurado`)
-      return failure('No hay JID destino configurado')
-    }
-
-    // Try builder first if available
-    let message: string
-    if (builder) {
-      const builderResult = await builder(getTodayDate())
-      if (isFailure(builderResult)) {
-        console.warn(`[${label}] Builder falló: ${builderResult.getError()}. Usando plantilla.`)
-        message = renderMessage(entry.message)
-      } else {
-        message = builderResult.getValue()
-      }
-    } else {
-      message = renderMessage(entry.message)
-    }
-
-    const result = await deps.sendMessage(jid, message)
-
-    if (isFailure(result)) {
-      console.error(`[${label}] Error al enviar: ${result.getError()}`)
-    } else {
-      console.log(`[${label}] Mensaje enviado correctamente`)
-    }
-
-    return result
-  }
-
-  // ─── Public API ────────────────────────────────────────────────────
-
-  const startAll = (config: CronConfig): void => {
-    currentConfig = config
-    morningLastFired = null
-    nightLastFired = null
-
-    if (checkInterval !== null) {
-      clearInterval(checkInterval)
-    }
-
-    checkInterval = setInterval(tick, CHECK_INTERVAL_MS)
-
-    console.log('✅ CRON scheduler iniciado')
-    if (config.morning.enabled) {
-      console.log(`   🌞 Matutino: ${config.morning.time} (${config.morning.days !== '*' ? `días ${config.morning.days}` : 'diario'})`)
-    } else {
-      console.log(`   🌞 Matutino: deshabilitado`)
-    }
-    if (config.night.enabled) {
-      console.log(`   🌙 Nocturno: ${config.night.time} (${config.night.days !== '*' ? `días ${config.night.days}` : 'diario'})`)
-    } else {
-      console.log(`   🌙 Nocturno: deshabilitado`)
-    }
-
-    // Also do an immediate check
-    tick()
-  }
+    tick();
+  };
 
   const stopAll = (): void => {
-    if (checkInterval !== null) {
-      clearInterval(checkInterval)
-      checkInterval = null
+    if (checkInterval) {
+      clearInterval(checkInterval);
+      checkInterval = null;
     }
-    currentConfig = null
-    morningLastFired = null
-    nightLastFired = null
-    console.log('CRON scheduler detenido')
-  }
 
-  const reload = (config: CronConfig): void => {
-    console.log('Recargando configuración CRON...')
-    startAll(config)
-  }
+    currentState = null;
+    lastFired = new Map();
+    console.log("CRON scheduler detenido");
+  };
 
-  const triggerMorning = async (config: CronConfig): Promise<Result<void, string>> => {
-    console.log('🔵 Gatillo manual: CRON MATUTINO')
-    return executeJob(config.morning, 'MATUTINO (manual)', config.targetJid, deps.buildMorningMessage)
-  }
+  const reload = (state: CronRuntimeState): void => {
+    console.log("Recargando cron jobs...");
+    startAll(state);
+  };
 
-  const triggerNight = async (config: CronConfig): Promise<Result<void, string>> => {
-    console.log('🟡 Gatillo manual: CRON NOCTURNO')
-    return executeJob(config.night, 'NOCTURNO (manual)', config.targetJid, deps.buildNightMessage)
-  }
-
-  const previewMorning = (config: CronConfig): string => {
-    return renderMessage(config.morning.message)
-  }
-
-  const previewNight = (config: CronConfig): string => {
-    return renderMessage(config.night.message)
-  }
+  const triggerCronJob = (
+    cronJob: CronJob,
+    settings: AppSettings,
+  ): Promise<Result<void, string>> => {
+    return executeCronJob(cronJob, settings, `${cronJob.name} manual`);
+  };
 
   return {
     startAll,
     stopAll,
     reload,
-    triggerMorning,
-    triggerNight,
-    previewMorning,
-    previewNight,
-  }
-}
+    triggerCronJob,
+  };
+};

@@ -1,8 +1,8 @@
 /**
  * Exchange Rate Repository — Supabase queries for daily exchange rates.
  *
- * Queries the exchange_rates table for the rate of a given date,
- * returning the most recently updated entry.
+ * Queries the exchange_rates table for the latest available rate,
+ * preferring the newest date and then the most recently updated entry.
  *
  * @see docs/spec-whatsapp-service.md section 9
  */
@@ -18,8 +18,8 @@ export interface ExchangeRateRepositoryDeps {
 
 export interface ExchangeRateRepository {
   /**
-   * Get the exchange rate for a specific date.
-   * Returns null if no rate is found for that date.
+   * Get the latest available exchange rate.
+   * Returns null if no rate is found.
    */
   getRateForDate: (date: string) => Promise<Result<number | null, string>>
 }
@@ -40,13 +40,13 @@ export const makeExchangeRateRepository = (
   deps: ExchangeRateRepositoryDeps,
 ): ExchangeRateRepository => {
   const getRateForDate = async (
-    date: string,
+    _date: string,
   ): Promise<Result<number | null, string>> => {
     try {
       const { data, error } = await deps.supabase
         .from('exchange_rates')
         .select('rate')
-        .eq('date', date)
+        .order('date', { ascending: false })
         .order('updated_at', { ascending: false })
         .limit(1)
 

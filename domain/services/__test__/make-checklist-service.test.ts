@@ -14,12 +14,15 @@ import type { WasherRental } from '../../entities/washer-rental.ts'
 const createMockRentalsRepo = (
   rentals: WasherRental[] | null,
   error: string | null = null,
+  streetWashers: WasherRental[] | null = rentals,
 ) => ({
   getPendingPickups: async () =>
     error ? failure(error) : success(rentals!),
   getActiveRentalsForDate: async () => failure('not mocked'),
   getUnpaidRentals: async () => failure('not mocked'),
   getAllActiveRentals: async () => failure('not mocked'),
+  getStreetWashers: async () =>
+    error ? failure(error) : success(streetWashers!),
 })
 
 const createSampleRental = (

@@ -16,15 +16,54 @@ const createMockSupabase = (
 ) => ({
   from: () => ({
     select: () => ({
-      eq: () => ({
-        order: () => ({
+      order: (firstColumn: string, firstOptions: { ascending: boolean }) => ({
+        order: (secondColumn: string, secondOptions: { ascending: boolean }) => ({
           limit: () =>
-            Promise.resolve({ data: returnData, error: returnError }),
+            Promise.resolve({
+              data: returnData,
+              error: returnError,
+              queryMeta: {
+                firstColumn,
+                firstOptions,
+                secondColumn,
+                secondOptions,
+              },
+            }),
         }),
       }),
     }),
   }),
 })
+
+const createTrackingSupabase = (
+  returnData: unknown[] | null,
+  returnError: { message: string } | null = null,
+) => {
+  const calls: Array<{ column: string; ascending: boolean }> = []
+
+  return {
+    calls,
+    client: {
+      from: () => ({
+        select: () => ({
+          order: (column: string, options: { ascending: boolean }) => {
+            calls.push({ column, ascending: options.ascending })
+
+            return {
+              order: (nextColumn: string, nextOptions: { ascending: boolean }) => {
+                calls.push({ column: nextColumn, ascending: nextOptions.ascending })
+
+                return {
+                  limit: () => Promise.resolve({ data: returnData, error: returnError }),
+                }
+              },
+            }
+          },
+        }),
+      }),
+    },
+  }
+}
 
 // ─── Tests ─────────────────────────────────────────────────────────────────
 
@@ -66,4 +105,23 @@ Deno.test('3. getRateForDate returns failure on Supabase error', async () => {
     result.getError().includes('Database error'),
     'Error should contain Supabase message',
   )
+})
+
+Deno.test('4. getRateForDate requests latest available rate by date and updated_at', async () => {
+  const trackingSupabase = createTrackingSupabase([
+    { id: 'rate-2', date: '2024-01-16', rate: 110, updated_at: '2024-01-16T12:00:00.000Z' },
+  ])
+
+  const repo = makeExchangeRateRepository({
+    supabase: trackingSupabase.client as any,
+  })
+
+  const result = await repo.getRateForDate('2024-01-15')
+
+  assert(!isFailure(result), 'Result should be success')
+  assertEquals(result.getValue(), 110)
+  assertEquals(trackingSupabase.calls, [
+    { column: 'date', ascending: false },
+    { column: 'updated_at', ascending: false },
+  ])
 })

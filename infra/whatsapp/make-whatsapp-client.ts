@@ -11,9 +11,11 @@
  * @see docs/spec-whatsapp-service.md section 7
  */
 
-import { type ConnectionStatus } from './whatsapp-types.ts'
-import QRCode from 'npm:qrcode'
-
+import {
+  type ConnectionStatus,
+  type WhatsAppSessionPhase,
+  type WhatsAppSessionState,
+} from './whatsapp-types.ts'
 // ─── Types ─────────────────────────────────────────────────────────────────
 
 /**
@@ -23,9 +25,17 @@ import QRCode from 'npm:qrcode'
 export interface WASocket {
   ev: {
     on: (event: string, handler: (...args: any[]) => void) => void
-    removeListener: (event: string, handler: (...args: any[]) => void) => void
+    removeListener?: (event: string, handler: (...args: any[]) => void) => void
   }
   end: (input?: unknown) => void
+  sendMessage?: (jid: string, content: { text: string }) => Promise<unknown>
+  groupFetchAllParticipating?: () => Promise<
+    Record<string, { subject: string; id: string }>
+  >
+  waUploadToServer?: (...args: unknown[]) => Promise<unknown>
+  user?: {
+    id?: string
+  }
 }
 
 /**
@@ -40,6 +50,17 @@ export interface BaileysBindings {
   DisconnectReason: { loggedOut: number }
 }
 
+export interface QRCodeBindings {
+  toString: (
+    value: string,
+    options: { type: string; small: boolean },
+  ) => Promise<string>
+  toDataURL: (value: string) => Promise<string>
+}
+
+const encodeSvgDataUrl = (svg: string): string =>
+  `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+
 /**
  * Public API returned by makeWhatsAppClient.
  */
@@ -48,11 +69,45 @@ export interface WhatsAppClient {
   stop: () => Promise<void>
   getSocket: () => WASocket | null
   getConnectionStatus: () => ConnectionStatus
+  getSessionState: () => WhatsAppSessionState
+  getOwnJid: () => string
 }
+
+const normalizeOwnJid = (jid: string): string => jid.replace(/:\d+@/, '@')
 
 // ─── Lazy default bindings ────────────────────────────────────────────────
 
 let _cachedBindings: BaileysBindings | null = null
+let _cachedQRCode: QRCodeBindings | null = null
+
+const loadQRCode = async (): Promise<QRCodeBindings> => {
+  if (_cachedQRCode) return _cachedQRCode
+  const qrCode = await import('npm:qrcode')
+  _cachedQRCode = {
+    toString: qrCode.toString,
+    toDataURL: qrCode.toDataURL,
+  }
+  return _cachedQRCode
+}
+
+const nowIso = (): string => new Date().toISOString()
+
+const createSessionState = (
+  overrides: Partial<WhatsAppSessionState> = {},
+): WhatsAppSessionState => ({
+  connectionStatus: 'closed',
+  phase: 'disconnected',
+  requiresUserAction: false,
+  canAutoReconnect: false,
+  reconnectAttempt: 0,
+  nextReconnectDelayMs: null,
+  qr: null,
+  qrDataUrl: null,
+  qrGeneratedAt: null,
+  lastDisconnectCode: null,
+  updatedAt: nowIso(),
+  ...overrides,
+})
 
 /**
  * Loads the real Baileys package on first call.
@@ -65,7 +120,7 @@ const loadDefaultBindings = async (): Promise<BaileysBindings> => {
   const mod = await import('npm:baileys@7.0.0-rc11')
 
   _cachedBindings = {
-    makeWASocket: (config) => mod.makeWASocket(config),
+    makeWASocket: (config) => mod.makeWASocket(config as never) as unknown as WASocket,
     useMultiFileAuthState: async (folder: string) =>
       mod.useMultiFileAuthState(folder),
     DisconnectReason: mod.DisconnectReason,
@@ -90,7 +145,13 @@ const loadDefaultBindings = async (): Promise<BaileysBindings> => {
  * console.log(client.getConnectionStatus())
  */
 export const makeWhatsAppClient = (
-  config: { authFolder: string } & Partial<BaileysBindings>,
+  config: {
+    authFolder: string
+    clearAuthState?: (folder: string) => Promise<void>
+    onSocket?: (socket: WASocket) => void
+    onConnectionOpen?: (ownJid: string) => void
+    qrCode?: QRCodeBindings
+  } & Partial<BaileysBindings>,
 ): WhatsAppClient => {
   const { authFolder } = config
 
@@ -101,6 +162,42 @@ export const makeWhatsAppClient = (
   let reconnectTimer: number | null = null
   let isStopping = false
   let bindings: BaileysBindings | null = null
+  let ownJid = ''
+  let session = createSessionState()
+  let relinkAttemptScheduled = false
+
+  const updateSession = (
+    next: Partial<WhatsAppSessionState>,
+  ): WhatsAppSessionState => {
+    session = {
+      ...session,
+      ...next,
+      connectionStatus: status,
+      updatedAt: nowIso(),
+    }
+
+    return session
+  }
+
+  const clearQrSession = (): Partial<WhatsAppSessionState> => ({
+    qr: null,
+    qrDataUrl: null,
+    qrGeneratedAt: null,
+  })
+
+  const clearAuthState = async (): Promise<void> => {
+    if (config.clearAuthState) {
+      await config.clearAuthState(authFolder)
+      return
+    }
+
+    try {
+      await Deno.remove(authFolder, { recursive: true })
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return
+      throw error
+    }
+  }
 
   // ─── Resolve bindings (provided or lazy-loaded) ────────────────────
 
@@ -133,6 +230,16 @@ export const makeWhatsAppClient = (
       auth: state,
       qrTimeout: 120_000,
     })
+    updateSession({ nextReconnectDelayMs: null })
+    config.onSocket?.(socket)
+
+    const syncOwnJid = (): void => {
+      const jid = socket?.user?.id
+      if (!jid) return
+      ownJid = normalizeOwnJid(jid)
+    }
+
+    syncOwnJid()
 
     socket.ev.on('creds.update', saveCreds)
 
@@ -142,8 +249,23 @@ export const makeWhatsAppClient = (
       const lastDisconnect = update.lastDisconnect as
         | { error?: { output?: { statusCode?: number } } }
         | undefined
+      const disconnectCode = lastDisconnect?.error?.output?.statusCode ?? null
 
       if (qr) {
+        status = status === 'loggedOut' ? 'loggedOut' : 'connecting'
+        const qrGeneratedAt = nowIso()
+        updateSession({
+          phase: 'qr_pending',
+          requiresUserAction: true,
+          canAutoReconnect: false,
+          reconnectAttempt: 0,
+          nextReconnectDelayMs: null,
+          qr,
+          qrDataUrl: null,
+          qrGeneratedAt,
+          lastDisconnectCode: disconnectCode,
+        })
+
         // Baileys v7 ya no imprime QR automáticamente.
         // El campo `qr` es un string que debemos convertir a QR.
         console.log('\n═══════════════════════════════════════════')
@@ -151,18 +273,74 @@ export const makeWhatsAppClient = (
         console.log('  (WhatsApp → Dispositivos vinculados)')
         console.log('═══════════════════════════════════════════\n')
 
-        QRCode.toString(qr, { type: 'terminal', small: true })
+        const qrCodeLoader = config.qrCode
+          ? Promise.resolve(config.qrCode)
+          : loadQRCode()
+
+        qrCodeLoader
+          .then((qrCode) => qrCode.toString(qr, { type: 'terminal', small: true }))
           .then((qrAscii: string) => console.log(qrAscii))
           .catch(() => console.log(qr)) // fallback: link si falla la librería
 
+        qrCodeLoader
+          .then((qrCode) => qrCode.toDataURL(qr))
+          .then((qrDataUrl) => {
+            updateSession({
+              phase: 'qr_pending',
+              requiresUserAction: true,
+              canAutoReconnect: false,
+              qr,
+              qrDataUrl,
+              qrGeneratedAt,
+              lastDisconnectCode: disconnectCode,
+            })
+          })
+          .catch(async () => {
+            const fallbackQrDataUrl = await qrCodeLoader
+              .then((qrCode) => qrCode.toString(qr, { type: 'svg', small: true }))
+              .then(encodeSvgDataUrl)
+              .catch(() => null)
+
+            updateSession({
+              phase: 'qr_pending',
+              requiresUserAction: true,
+              canAutoReconnect: false,
+              qr,
+              qrDataUrl: fallbackQrDataUrl,
+              qrGeneratedAt,
+              lastDisconnectCode: disconnectCode,
+            })
+          })
+
         console.log('\n═══════════════════════════════════════════\n')
+        relinkAttemptScheduled = false
       }
 
-      if (connection === 'connecting' && status !== 'open') {
+      if (connection === 'connecting') {
         status = 'connecting'
+        const phase = session.requiresUserAction
+          ? (session.qr ? 'qr_pending' : 'relink_required')
+          : 'reconnecting'
+        updateSession({
+          phase,
+          canAutoReconnect: !session.requiresUserAction,
+          nextReconnectDelayMs: null,
+        })
       } else if (connection === 'open') {
+        syncOwnJid()
         status = 'open'
         reconnectAttempts = 0
+        relinkAttemptScheduled = false
+        updateSession({
+          phase: 'connected',
+          requiresUserAction: false,
+          canAutoReconnect: false,
+          reconnectAttempt: 0,
+          nextReconnectDelayMs: null,
+          lastDisconnectCode: null,
+          ...clearQrSession(),
+        })
+        config.onConnectionOpen?.(ownJid)
       } else if (connection === 'close') {
         if (isStopping) return
 
@@ -172,6 +350,34 @@ export const makeWhatsAppClient = (
 
         if (isLoggedOut) {
           status = 'loggedOut'
+          reconnectAttempts = 0
+          updateSession({
+            phase: 'relink_required',
+            requiresUserAction: true,
+            canAutoReconnect: false,
+            reconnectAttempt: 0,
+            nextReconnectDelayMs: null,
+            lastDisconnectCode: disconnectCode,
+            ...clearQrSession(),
+          })
+
+          if (!relinkAttemptScheduled) {
+            relinkAttemptScheduled = true
+            reconnectTimer = setTimeout(async () => {
+              reconnectTimer = null
+
+              try {
+                relinkAttemptScheduled = false
+                await clearAuthState()
+                await createSocket()
+              } catch (error) {
+                console.error(
+                  'No se pudo limpiar la sesión de WhatsApp para re-vincular.',
+                  error,
+                )
+              }
+            }, 1000)
+          }
           return
         }
 
@@ -181,7 +387,19 @@ export const makeWhatsAppClient = (
           30_000,
         )
         reconnectAttempts++
-        reconnectTimer = setTimeout(createSocket, delay)
+        updateSession({
+          phase: 'reconnecting',
+          requiresUserAction: false,
+          canAutoReconnect: true,
+          reconnectAttempt: reconnectAttempts,
+          nextReconnectDelayMs: delay,
+          lastDisconnectCode: disconnectCode,
+          ...clearQrSession(),
+        })
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          return createSocket()
+        }, delay)
       }
     })
   }
@@ -206,11 +424,27 @@ export const makeWhatsAppClient = (
     }
 
     status = 'closed'
+    ownJid = ''
+    reconnectAttempts = 0
+    relinkAttemptScheduled = false
+    updateSession({
+      phase: 'disconnected',
+      requiresUserAction: false,
+      canAutoReconnect: false,
+      reconnectAttempt: 0,
+      nextReconnectDelayMs: null,
+      lastDisconnectCode: null,
+      ...clearQrSession(),
+    })
   }
 
   const getSocket = (): WASocket | null => socket
 
   const getConnectionStatus = (): ConnectionStatus => status
 
-  return { start, stop, getSocket, getConnectionStatus }
+  const getSessionState = (): WhatsAppSessionState => ({ ...session })
+
+  const getOwnJid = (): string => ownJid
+
+  return { start, stop, getSocket, getConnectionStatus, getSessionState, getOwnJid }
 }

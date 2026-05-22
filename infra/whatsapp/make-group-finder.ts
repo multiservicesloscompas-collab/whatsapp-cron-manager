@@ -6,15 +6,7 @@
 
 import { success, failure, type Result } from '../../types/result.ts'
 import { type ConnectionStatus } from './whatsapp-types.ts'
-
-/**
- * Minimal socket interface for group operations.
- */
-interface GroupFinderSocket {
-  groupFetchAllParticipating: () => Promise<
-    Record<string, { subject: string; id: string }>
-  >
-}
+import type { WASocket } from './make-whatsapp-client.ts'
 
 /**
  * Factory: creates a group finder function.
@@ -28,7 +20,7 @@ interface GroupFinderSocket {
  */
 export const makeGroupFinder = (
   deps: {
-    getSocket: () => GroupFinderSocket | null
+    getSocket: () => WASocket | null
     getConnectionStatus: () => ConnectionStatus
   },
 ) =>
@@ -41,7 +33,7 @@ async (groupName: string): Promise<Result<string, string>> => {
 
   const sock = deps.getSocket()
 
-  if (!sock) {
+  if (!sock?.groupFetchAllParticipating) {
     return failure('WhatsApp no está conectado')
   }
 

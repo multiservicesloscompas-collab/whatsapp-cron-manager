@@ -5,13 +5,7 @@
  */
 
 import { success, failure, type Result } from '../../types/result.ts'
-
-/**
- * Minimal socket interface for sending messages.
- */
-interface SendMessageSocket {
-  sendMessage: (jid: string, content: { text: string }) => Promise<unknown>
-}
+import type { WASocket } from './make-whatsapp-client.ts'
 
 /**
  * Factory: creates a sendMessage function.
@@ -23,12 +17,12 @@ interface SendMessageSocket {
  * const result = await sendMessage('123@g.us', 'Hola')
  */
 export const makeSendMessage = (
-  deps: { getSocket: () => SendMessageSocket | null },
+  deps: { getSocket: () => WASocket | null },
 ) =>
 async (jid: string, text: string): Promise<Result<void, string>> => {
   const sock = deps.getSocket()
 
-  if (!sock) {
+  if (!sock?.sendMessage) {
     return failure('WhatsApp no está conectado')
   }
 
